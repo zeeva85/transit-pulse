@@ -18,8 +18,20 @@ const readline = require("readline");
 const { normalizeRow, DATA_DIR } = require("./store");
 
 // Parquet schema — optional: true marks nullable columns.
+//
+// Every column is SNAPPY-compressed. parquetjs defaults to UNCOMPRESSED, which
+// wrote ~47 MB per day (188 bytes/row at 250k rows) and filled the 500 MB
+// Railway volume in about nine days. The same day is ~5.7 MB with snappy.
+// Snappy rather than gzip because hyparquet (store.js) and pyarrow both decode
+// it with no extra dependency.
 function buildSchema(parquet) {
-  return new parquet.ParquetSchema({
+  const fields = schemaFields();
+  for (const name of Object.keys(fields)) fields[name].compression = "SNAPPY";
+  return new parquet.ParquetSchema(fields);
+}
+
+function schemaFields() {
+  return ({
     bus_id:           { type: "UTF8" },
     route:            { type: "UTF8" },
     time:             { type: "INT64" },

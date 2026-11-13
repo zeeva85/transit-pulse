@@ -299,8 +299,20 @@ const config = {
   // STORE_STREAM_IDLE_CLOSE_MS: a JSONL write stream that hasn't been written
   //   to for this long is closed and removed. Prevents fd accumulation when
   //   dates roll over.
+  // STORE_MAX_BYTES: disk budget for the data directory. When the directory
+  //   grows past this, the OLDEST past-day parquets are deleted until it fits.
+  //   The Railway volume fails at 500 MB, so 400 MB leaves room for today's
+  //   still-growing JSONL (~95 MB by midnight) to be converted. Override with
+  //   the STORE_MAX_MB env var on a host with a bigger disk (0 disables).
+  //   Deleted days are gone from this host — run sync-data.sh to keep copies.
+  // STORE_MIN_DAYS_KEPT: never delete below this many stored days, whatever
+  //   the budget says. Protects yesterday's freshly converted file.
+  // STORE_PRUNE_INTERVAL_MS: how often the budget is checked.
   STORE_BUFFER_FLUSH_MS:        2_000,
   STORE_STREAM_IDLE_CLOSE_MS:   60_000,
+  STORE_MAX_BYTES:              400 * 1024 * 1024,
+  STORE_MIN_DAYS_KEPT:          3,
+  STORE_PRUNE_INTERVAL_MS:      10 * 60_000,
 
   // ── Weather (Open-Meteo) ─────────────────────────────────────────────────────
   // Used by: weather.js (fetch + cache), server.js (/api/weather endpoint),

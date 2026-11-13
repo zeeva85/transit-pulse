@@ -16,7 +16,8 @@
 const fs = require("fs");
 const path = require("path");
 const readline = require("readline");
-const { STORE_STREAM_IDLE_CLOSE_MS, FEED_SOURCES } = require("./config");
+const config = require("./config");
+const { STORE_STREAM_IDLE_CLOSE_MS, FEED_SOURCES } = config;
 
 // Index 0 of the pool is the preferred/original source (rapid-bus-kl). Used to
 // backfill `feed_source` on rows written before that column existed.
@@ -462,6 +463,79 @@ function listDates() {
   return [...byDate.values()].sort((a, b) => (a.date < b.date ? 1 : -1));
 }
 
+// ── Disk budget ─────────────────────────────────────────────────────────────
+// The production volume is small and fails outright once it fills, which used
+// to be handled by wiping it by hand (losing every stored day). This keeps the
+// directory under a byte budget by deleting the OLDEST past-day parquets, and
+// only those: today's JSONL, unconverted past JSOLs (the pipeline still owes
+// them a conversion) and every non-day file are never touched.
+const STORE_MAX_BYTES = process.env.STORE_MAX_MB != null && process.env.STORE_MAX_MB !== ""
+  ? Number(process.env.STORE_MAX_MB) * 1024 * 1024
+  : config.STORE_MAX_BYTES;
+let lastPrune = { at: null, deleted: [], dir_bytes: null };
+
+function dataDirBytes() {
+  let total = 0;
+  for (const name of fs.readdirSync(DATA_DIR)) {
+    try {
+      const st = fs.statSync(path.join(DATA_DIR, name));
+      if (st.isFile()) total += st.size;
+    } catch { /* raced with a rename/unlink — ignore */ }
+  }
+  return total;
+}
+
+// Returns { dir_bytes, deleted: [dates] }. Safe to call often: one readdir when
+// under budget. Callers hold the pipeline lock so a prune can never race a
+// rollover or maintenance rewrite of the same files.
+function pruneToBudget(todayKl) {
+  ensureDataDir();
+  let total = dataDirBytes();
+  const deleted = [];
+  if (!(STORE_MAX_BYTES > 0) || total <= STORE_MAX_BYTES) {
+    lastPrune = { at: lastPrune.at, deleted: lastPrune.deleted, dir_bytes: total };
+    return { dir_bytes: total, deleted };
+  }
+
+  const parquetRe = /^(\d{4}-\d{2}-\d{2})\.parquet$/;
+  const days = fs
+    .readdirSync(DATA_DIR)
+    .map((name) => (name.match(parquetRe) || [])[1])
+    .filter((d) => d && d !== todayKl)
+    .sort(); // oldest first
+  // Days that exist on disk in any form — the floor counts all of them, so a
+  // nearly-empty store is never emptied further.
+  let storedDays = listDates().filter((d) => d.source !== "parquet").length;
+
+  for (const date of days) {
+    if (total <= STORE_MAX_BYTES) break;
+    if (storedDays <= config.STORE_MIN_DAYS_KEPT) break;
+    for (const name of [`${date}.parquet`, `weather-${date}.json`]) {
+      const f = path.join(DATA_DIR, name);
+      try {
+        const { size } = fs.statSync(f);
+        fs.unlinkSync(f);
+        total -= size;
+      } catch { /* weather cache may not exist */ }
+    }
+    deleted.push(date);
+    storedDays -= 1;
+  }
+
+  if (deleted.length) {
+    console.warn(
+      `[store] over disk budget — deleted oldest day(s) ${deleted.join(", ")}; ` +
+        `directory now ${(total / 1048576).toFixed(0)} MB of ${(STORE_MAX_BYTES / 1048576).toFixed(0)} MB`
+    );
+  } else {
+    console.warn(
+      `[store] over disk budget (${(total / 1048576).toFixed(0)} MB) but nothing is safe to delete`
+    );
+  }
+  lastPrune = { at: Date.now(), deleted, dir_bytes: total };
+  return { dir_bytes: total, deleted };
+}
+
 // Used by /api/health.
 function storeStats() {
   const dates = listDates();
@@ -480,6 +554,12 @@ function storeStats() {
     parquet_days: parquetDays,
     bytes_stored: totalBytes,
     newest_date: dates[0] ? dates[0].date : null,
+    // Disk budget: whole-directory size, the limit, and what the last prune
+    // removed — so a deletion is visible instead of a silent gap.
+    dir_bytes: lastPrune.dir_bytes,
+    max_bytes: STORE_MAX_BYTES > 0 ? STORE_MAX_BYTES : null,
+    last_prune_ms: lastPrune.at,
+    last_pruned_dates: lastPrune.deleted,
     // history_dir (an absolute server filesystem path) was removed from this
     // payload — /api/health is unauthenticated and the path aided traversal
     // crafting + deployment fingerprinting.
@@ -492,6 +572,7 @@ module.exports = {
   closeWriter,
   loadDate,
   listDates,
+  pruneToBudget,
   storeStats,
   klDate,
   normalizeRow,

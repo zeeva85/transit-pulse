@@ -37,6 +37,7 @@ const {
   closeWriter,
   loadDate,
   listDates,
+  pruneToBudget,
   storeStats,
   klDate,
   DATA_DIR,
@@ -2177,6 +2178,17 @@ bootstrapSourceGtfs()
 // midnight even when no browser is actively polling /api/buses. The rollover
 // itself is single-flight (rolloverInFlight guard) so concurrent ticks are safe.
 setInterval(() => maybeRunDayRollover(Date.now()), 60_000).unref();
+
+// Disk-budget check. Runs under the pipeline lock so it can never delete a
+// file that rollover or maintenance is rewriting. Also runs once shortly after
+// boot, since a restart is exactly when a nearly-full volume bites.
+function runStorePrune() {
+  withPipelineLock(() => pruneToBudget(klDate(Date.now()))).catch((err) =>
+    console.error("[store] prune failed:", err.message)
+  );
+}
+setTimeout(runStorePrune, 30_000).unref();
+setInterval(runStorePrune, config.STORE_PRUNE_INTERVAL_MS).unref();
 
 // Background data-collection poller — ensures GTFS-RT data is fetched and
 // written to JSONL even when no browser client is actively polling /api/buses.
