@@ -55,6 +55,12 @@ async function isAlreadyAugmented(file) {
       }
     });
     rl.on("close", () => {
+      // Closing the readline interface does NOT close the file underneath it.
+      // Left open, the descriptor outlives the conversion: the JSONL is then
+      // replaced and deleted, but a deleted file keeps its disk space while
+      // any descriptor is open, so every converted day pinned ~100 MB on the
+      // volume until the next restart. That is what kept filling the disk.
+      stream.destroy();
       if (!answered) resolve(false);
     });
     rl.on("error", (err) => reject(err));
