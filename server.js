@@ -38,6 +38,7 @@ const {
   loadDate,
   listDates,
   pruneToBudget,
+  bootCleanup,
   storeStats,
   klDate,
   DATA_DIR,
@@ -1663,6 +1664,7 @@ app.post("/api/maintenance/run", requireAdmin, express.json({ limit: "16kb" }), 
         .map((d) => d.date)
     );
     let totalRows = 0;
+    let modelDaysUsed = 0;
     for (let i = 0; i < dates.length; i++) {
       const d = dates[i];
       // Skip today's in-progress data entirely — Python parity: both
@@ -1673,7 +1675,12 @@ app.post("/api/maintenance/run", requireAdmin, express.json({ limit: "16kb" }), 
       if (d.date === today) continue;
       const tDate = Date.now();
       let dateRows = 0;
-      const inModel = modelDates.has(d.date);
+      // Whole days, newest first, until the row budget is spent — the model's
+      // memory tracks rows held (see CROSS_DAY_MODEL_MAX_ROWS in config.js).
+      const inModel =
+        modelDates.has(d.date) &&
+        crossDayCtx.rowsSeenRef() < config.CROSS_DAY_MODEL_MAX_ROWS;
+      if (inModel) modelDaysUsed += 1;
       await loadDate(d.date, (row) => {
         if (inModel) crossDayCtx.consume(row);
         unknownCtx.consume(row, d.date);
@@ -1684,7 +1691,7 @@ app.post("/api/maintenance/run", requireAdmin, express.json({ limit: "16kb" }), 
         `[maintenance] ${i + 1}/${dates.length} ${d.date}: ${dateRows.toLocaleString()} rows in ${Date.now() - tDate}ms`
       );
     }
-    const model = finalizeCrossDayModel(crossDayCtx, modelDates.size);
+    const model = finalizeCrossDayModel(crossDayCtx, modelDaysUsed);
     // Install into the cross-day cache — this freshly-built model used to be
     // discarded, leaving buildHistoricalBuses adjusting against a stale (or
     // absent) model until the next midnight rebuild.
@@ -2143,6 +2150,16 @@ async function bootstrapSourceGtfs() {
   console.log(`[gtfs] loaded ${FEED_SOURCE.id} bundle from ${GTFS_DIR}`);
 }
 
+// First thing, before any write: remove leftover temporary files and free
+// disk space if the volume is short. Synchronous on purpose — nothing else is
+// running yet, and on a full volume the process must make room before its
+// first append rather than 30 s later.
+try {
+  bootCleanup(klDate(Date.now()));
+} catch (err) {
+  console.error("[startup] disk cleanup failed:", err.message);
+}
+
 bootstrapSourceGtfs()
   .catch((err) => console.error("[startup] static GTFS bootstrap failed:", err.message))
   .then(() => restorePersistedSource())
@@ -2230,14 +2247,20 @@ async function startupMaintenanceLocked() {
   );
   const crossDayCtx = buildCrossDayModelFromRow();
   const unknownCtx = unknownAccumulatorFromRow();
+  let modelDaysUsed = 0;
   for (const d of dates) {
-    const inModel = modelDates.has(d.date);
+    // Whole days, newest first, until the row budget is spent — the model's
+    // memory tracks rows held (see CROSS_DAY_MODEL_MAX_ROWS in config.js).
+    const inModel =
+      modelDates.has(d.date) &&
+      crossDayCtx.rowsSeenRef() < config.CROSS_DAY_MODEL_MAX_ROWS;
+    if (inModel) modelDaysUsed += 1;
     await loadDate(d.date, (row) => {
       if (inModel) crossDayCtx.consume(row);
       unknownCtx.consume(row, d.date);
     });
   }
-  const model = finalizeCrossDayModel(crossDayCtx, modelDates.size);
+  const model = finalizeCrossDayModel(crossDayCtx, modelDaysUsed);
   // Install into the cross-day cache so boot doesn't need a second
   // full-history scan via getCrossDayModel (the two used to run
   // CONCURRENTLY at boot whenever a pending JSONL existed — double the

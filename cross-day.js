@@ -13,7 +13,7 @@
 // Case-3 (no typical at all) → leave the row as-is.
 
 const { loadDate, listDates } = require("./store");
-const { CROSS_DAY_BUCKETS_PER_DAY: BUCKETS_PER_DAY, CROSS_DAY_POSITION_JUMP_KM: POSITION_JUMP_KM, CROSS_DAY_MODEL_MAX_DAYS: MODEL_MAX_DAYS } = require("./config");
+const { CROSS_DAY_BUCKETS_PER_DAY: BUCKETS_PER_DAY, CROSS_DAY_POSITION_JUMP_KM: POSITION_JUMP_KM, CROSS_DAY_MODEL_MAX_DAYS: MODEL_MAX_DAYS, CROSS_DAY_MODEL_MAX_ROWS: MODEL_MAX_ROWS } = require("./config");
 
 const EARTH_R_KM = 6371.0088;
 function haversineKm(lat1, lon1, lat2, lon2) {
@@ -61,11 +61,19 @@ async function buildCrossDayModel({ onProgress = null } = {}) {
   const byRouteBucketRaw = new Map();
   const byBusBucketRaw = new Map(); // tier 3: (bus_id, bucket) for unknown-route buses
   let totalRows = 0;
+  let rowsSeen = 0; // every row held by the accumulators, all tiers
+  let daysUsed = 0;
 
   for (let i = 0; i < dates.length; i++) {
+    // Memory tracks ROWS, not days: stop taking older days once the row
+    // budget is spent (see CROSS_DAY_MODEL_MAX_ROWS). Checked between days so
+    // a day is always consumed whole.
+    if (rowsSeen >= MODEL_MAX_ROWS) break;
     const d = dates[i];
+    daysUsed += 1;
     await loadDate(d.date, (row) => {
       if (row.lat == null || row.lon == null) return;
+      rowsSeen += 1;
       const b = bucketOf(row.time);
 
       // Tier 3: all rows with valid positions (includes unknown-route)
@@ -110,7 +118,7 @@ async function buildCrossDayModel({ onProgress = null } = {}) {
     byRouteBucket,
     byBusBucket,
     total_rows: totalRows,
-    days_scanned: dates.length,
+    days_scanned: daysUsed,
     built_at_ms: Date.now(),
   };
 }

@@ -84,57 +84,76 @@ async function convertDayToParquet(klDateStr) {
   // moment (midnight rollover) the cross-day rebuild already peaks memory.
   // The awaited appendRow provides natural backpressure.
   const schema = buildSchema(parquet);
-  const writer = await parquet.ParquetWriter.openFile(schema, tmpPath);
+  // Open the output stream here (instead of ParquetWriter.openFile) so a
+  // failed conversion can close the descriptor and delete its partial file.
+  // Left behind, those per-process temp files were never reused or removed
+  // and slowly filled the volume.
+  const os = fs.createWriteStream(tmpPath);
+  let osErr = null;
+  os.on("error", (err) => { if (!osErr) osErr = err; });
   let rowCount = 0;
 
-  const stream = fs.createReadStream(jsonlPath, { encoding: "utf8" });
-  const rl = readline.createInterface({ input: stream, crlfDelay: Infinity });
-  for await (const line of rl) {
-    if (!line.trim()) continue;
-    let r;
-    try {
-      r = normalizeRow(JSON.parse(line));
-    } catch {
-      continue; /* skip malformed lines */
+  try {
+    const writer = await parquet.ParquetWriter.openStream(schema, os);
+
+    const stream = fs.createReadStream(jsonlPath, { encoding: "utf8" });
+    const rl = readline.createInterface({ input: stream, crlfDelay: Infinity });
+    for await (const line of rl) {
+      if (!line.trim()) continue;
+      let r;
+      try {
+        r = normalizeRow(JSON.parse(line));
+      } catch {
+        continue; /* skip malformed lines */
+      }
+      rowCount += 1;
+      await writer.appendRow({
+        bus_id:           String(r.bus_id || ""),
+        route:            String(r.route || "Unknown"),
+        time:             Math.round(Number(r.time) || 0),
+        lat:              toDouble(r.lat),
+        lon:              toDouble(r.lon),
+        speed:            toDouble(r.speed),
+        speed_corrected:  toDouble(r.speed_corrected),
+        calculated_speed: toDouble(r.calculated_speed),
+        speed_kalman:     toDouble(r.speed_kalman),
+        weighted_speed:   toDouble(r.weighted_speed),
+        trust_score:      toDouble(r.trust_score),
+        adj_lat:          toDouble(r.adj_lat),
+        adj_lon:          toDouble(r.adj_lon),
+        snap_shape_id:    r.snap_shape_id != null ? String(r.snap_shape_id) : null,
+        snap_cumdist:     toDouble(r.snap_cumdist),
+        weather_temp:     toDouble(r.weather_temp),
+        weather_precip:   toDouble(r.weather_precip),
+        weather_wind:     toDouble(r.weather_wind),
+        weather_code:     r.weather_code != null ? Math.round(Number(r.weather_code)) : null,
+        feed_source:      r.feed_source != null ? String(r.feed_source) : null,
+      });
     }
-    rowCount += 1;
-    await writer.appendRow({
-      bus_id:           String(r.bus_id || ""),
-      route:            String(r.route || "Unknown"),
-      time:             Math.round(Number(r.time) || 0),
-      lat:              toDouble(r.lat),
-      lon:              toDouble(r.lon),
-      speed:            toDouble(r.speed),
-      speed_corrected:  toDouble(r.speed_corrected),
-      calculated_speed: toDouble(r.calculated_speed),
-      speed_kalman:     toDouble(r.speed_kalman),
-      weighted_speed:   toDouble(r.weighted_speed),
-      trust_score:      toDouble(r.trust_score),
-      adj_lat:          toDouble(r.adj_lat),
-      adj_lon:          toDouble(r.adj_lon),
-      snap_shape_id:    r.snap_shape_id != null ? String(r.snap_shape_id) : null,
-      snap_cumdist:     toDouble(r.snap_cumdist),
-      weather_temp:     toDouble(r.weather_temp),
-      weather_precip:   toDouble(r.weather_precip),
-      weather_wind:     toDouble(r.weather_wind),
-      weather_code:     r.weather_code != null ? Math.round(Number(r.weather_code)) : null,
-      feed_source:      r.feed_source != null ? String(r.feed_source) : null,
-    });
-  }
 
-  // Empty day (zero parseable rows): keep the old semantics — delete the
-  // JSONL, write no parquet. The writer was already opened against the tmp
-  // path, so close it defensively and remove the tmp.
-  if (rowCount === 0) {
-    try { await writer.close(); } catch { /* empty writer may throw */ }
-    try { fs.unlinkSync(tmpPath); } catch { /* ignore */ }
-    fs.unlinkSync(jsonlPath);
-    return { rows: 0, size_bytes: 0 };
-  }
+    // Empty day (zero parseable rows): keep the old semantics — delete the
+    // JSONL, write no parquet. The writer was already opened against the tmp
+    // path, so close it defensively and remove the tmp.
+    if (rowCount === 0) {
+      try { await writer.close(); } catch { /* empty writer may throw */ }
+      os.destroy();
+      try { fs.unlinkSync(tmpPath); } catch { /* ignore */ }
+      fs.unlinkSync(jsonlPath);
+      return { rows: 0, size_bytes: 0 };
+    }
 
-  await writer.close();
-  // Atomic replace.
-  fs.renameSync(tmpPath, outPath);
+    await writer.close();
+    if (osErr) throw osErr;
+    // Atomic replace.
+    fs.renameSync(tmpPath, outPath);
+  } catch (err) {
+    // The JSONL is untouched and stays the source of truth. Close the handle
+    // before unlinking (an unlinked file keeps its space while a descriptor
+    // is open) so a failed run never leaves the volume fuller than before.
+    os.destroy();
+    try { fs.unlinkSync(tmpPath); } catch { /* never created, or already gone */ }
+    throw err;
+  }
 
   // Verify the parquet is readable and complete BEFORE deleting the JSONL —
   // it is the only recovery source. loadDate's corrupt-parquet fallback

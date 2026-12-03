@@ -42,10 +42,12 @@ function buildCrossDayModelFromRow() {
   const byRouteBucket = new Map();
   const byBusBucket = new Map(); // tier 3: (bus_id, bucket) — includes unknown-route buses
   let totalRows = 0;
+  let rowsSeen = 0; // every row held by the accumulators, all tiers
 
   function consume(row) {
     if (row.lat == null || row.lon == null) return;
     if (!Number.isFinite(row.lat) || !Number.isFinite(row.lon)) return;
+    rowsSeen += 1;
     const b = bucketOf(row.time);
 
     // Tier 3: all rows with valid positions (includes unknown-route). Must be
@@ -81,7 +83,16 @@ function buildCrossDayModelFromRow() {
     totalRows += 1;
   }
 
-  return { consume, byBusRouteBucket, byRouteBucket, byBusBucket, totalRowsRef: () => totalRows };
+  // rowsSeenRef lets the caller stop feeding older days once the row budget
+  // (config.CROSS_DAY_MODEL_MAX_ROWS) is spent — memory tracks rows held.
+  return {
+    consume,
+    byBusRouteBucket,
+    byRouteBucket,
+    byBusBucket,
+    totalRowsRef: () => totalRows,
+    rowsSeenRef: () => rowsSeen,
+  };
 }
 
 function finalizeCrossDayModel(ctx, daysScanned = 0) {
@@ -97,6 +108,13 @@ function finalizeCrossDayModel(ctx, daysScanned = 0) {
   for (const [k, v] of ctx.byBusBucket) {
     final3.set(k, { lat: median(v.lats), lon: median(v.lons), n: v.lats.length });
   }
+  // Release the raw per-row accumulators now. The caller's ctx stays in scope
+  // while it goes on to augment and convert the pending days, and holding
+  // ~100 MB of lat/lon arrays through that step is what pushed the worst-case
+  // startup past 200 MB of live heap. The medians above are all that is kept.
+  ctx.byBusRouteBucket.clear();
+  ctx.byRouteBucket.clear();
+  ctx.byBusBucket.clear();
   return {
     byBusRouteBucket: final1,
     byRouteBucket: final2,

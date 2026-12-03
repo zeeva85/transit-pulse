@@ -258,9 +258,17 @@ const config = {
   //   history if unbounded), and the model rebuilds at midnight rollover on
   //   the production container while it serves live traffic. A recent window
   //   is also more representative — routes change over time.
+  // CROSS_DAY_MODEL_MAX_ROWS: the real memory bound. The day cap above was
+  //   sized when a day was ~60k rows; at ~250k rows a day (30 s cadence) the
+  //   same 60 days is 15M rows. Measured on 250k-row days under the 380 MB
+  //   heap cap: 6 days peaks ~300 MB RSS, 18-22 days ~500 MB, which is the
+  //   512 MB container limit, so the process died about three weeks after
+  //   every volume wipe. Days are taken newest-first and whole (a day is
+  //   never cut in half), stopping once this many rows have been consumed.
   CROSS_DAY_BUCKETS_PER_DAY:    48,
   CROSS_DAY_POSITION_JUMP_KM:   2,
   CROSS_DAY_MODEL_MAX_DAYS:     60,
+  CROSS_DAY_MODEL_MAX_ROWS:     1_000_000,
 
   // ── Heatmap accumulator ──────────────────────────────────────────────────────
   // Used by: heatmap.js.
@@ -301,18 +309,28 @@ const config = {
   //   dates roll over.
   // STORE_MAX_BYTES: disk budget for the data directory. When the directory
   //   grows past this, the OLDEST past-day parquets are deleted until it fits.
-  //   The Railway volume fails at 500 MB, so 400 MB leaves room for today's
-  //   still-growing JSONL (~95 MB by midnight) to be converted. Override with
+  //   The Railway volume is 500 MB. This cap alone does NOT leave enough room
+  //   for the midnight conversion (see STORE_CONVERT_RESERVE_FACTOR below,
+  //   which is what actually guarantees it). Override with
   //   the STORE_MAX_MB env var on a host with a bigger disk (0 disables).
   //   Deleted days are gone from this host — run sync-data.sh to keep copies.
   // STORE_MIN_DAYS_KEPT: never delete below this many stored days, whatever
   //   the budget says. Protects yesterday's freshly converted file.
   // STORE_PRUNE_INTERVAL_MS: how often the budget is checked.
+  // STORE_CONVERT_RESERVE_FACTOR / STORE_FREE_MARGIN_BYTES: free disk space
+  //   the prune keeps available on top of the byte budget. Converting a day
+  //   first writes an augmented copy of its JSONL next to the original
+  //   (measured 115 MB for an 86 MB day, 1.34x), so the disk must have room for that copy
+  //   or the midnight rollover fails with ENOSPC. Reserve = largest JSONL in
+  //   the directory x factor + margin, checked against the real free space
+  //   reported by the filesystem. On a large disk this never triggers.
   STORE_BUFFER_FLUSH_MS:        2_000,
   STORE_STREAM_IDLE_CLOSE_MS:   60_000,
   STORE_MAX_BYTES:              400 * 1024 * 1024,
   STORE_MIN_DAYS_KEPT:          3,
   STORE_PRUNE_INTERVAL_MS:      10 * 60_000,
+  STORE_CONVERT_RESERVE_FACTOR: 1.6,
+  STORE_FREE_MARGIN_BYTES:      20 * 1024 * 1024,
 
   // ── Weather (Open-Meteo) ─────────────────────────────────────────────────────
   // Used by: weather.js (fetch + cache), server.js (/api/weather endpoint),

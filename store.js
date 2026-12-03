@@ -70,10 +70,36 @@ function fileFor(klDateStr) {
 // rolls.
 const writers = new Map(); // klDateStr -> { stream, lastUsedMs } // explicit flush every 2 s
 
+// A failed append (ENOSPC on a full volume, EIO, …) must never take the
+// process down: a stream 'error' with no listener is an uncaught exception,
+// and dying on the first write of every boot is what turned "disk is full"
+// into a crash loop that could not clean up after itself. The rows of that
+// tick are lost; the stream is dropped so the next tick opens a fresh one and
+// collection resumes as soon as there is room again.
+const writeErrors = { count: 0, last_ms: null, last_code: null };
+let lastWriteErrorLogMs = 0;
+function noteWriteError(err) {
+  writeErrors.count += 1;
+  writeErrors.last_ms = Date.now();
+  writeErrors.last_code = (err && err.code) || "UNKNOWN";
+  if (Date.now() - lastWriteErrorLogMs > 60_000) {
+    lastWriteErrorLogMs = Date.now();
+    console.error(
+      `[store] write failed (${writeErrors.last_code}): ${err && err.message}. ` +
+        `Rows are being dropped until this clears (${writeErrors.count} failed write(s) so far).`
+    );
+  }
+}
+
 function getStream(klDateStr) {
   let w = writers.get(klDateStr);
   if (!w) {
     const stream = fs.createWriteStream(fileFor(klDateStr), { flags: "a" });
+    stream.on("error", (err) => {
+      const cur = writers.get(klDateStr);
+      if (cur && cur.stream === stream) writers.delete(klDateStr);
+      noteWriteError(err);
+    });
     w = { stream, lastUsedMs: Date.now() };
     writers.set(klDateStr, w);
   } else {
@@ -472,7 +498,7 @@ function listDates() {
 const STORE_MAX_BYTES = process.env.STORE_MAX_MB != null && process.env.STORE_MAX_MB !== ""
   ? Number(process.env.STORE_MAX_MB) * 1024 * 1024
   : config.STORE_MAX_BYTES;
-let lastPrune = { at: null, deleted: [], dir_bytes: null };
+let lastPrune = { at: null, deleted: [], dir_bytes: null, free_bytes: null, reserve_bytes: null };
 
 function dataDirBytes() {
   let total = 0;
@@ -485,15 +511,66 @@ function dataDirBytes() {
   return total;
 }
 
-// Returns { dir_bytes, deleted: [dates] }. Safe to call often: one readdir when
-// under budget. Callers hold the pipeline lock so a prune can never race a
-// rollover or maintenance rewrite of the same files.
+// Real free space on the filesystem that holds DATA_DIR, or null when the
+// platform cannot report it. Asking the disk beats guessing its size: the
+// 400 MB byte budget alone assumed 100 MB of headroom was enough, and the
+// midnight conversion needs more than that.
+function freeDiskBytes() {
+  try {
+    if (typeof fs.statfsSync !== "function") return null;
+    const s = fs.statfsSync(DATA_DIR);
+    return Number(s.bavail) * Number(s.bsize);
+  } catch {
+    return null;
+  }
+}
+
+// Free space the next day conversion needs. Augmentation writes a full
+// rewritten copy of the day's JSONL beside the original before swapping them,
+// so the room required scales with the largest JSONL present (today's, which
+// is converted at midnight, or a past day still waiting for conversion).
+function conversionReserveBytes() {
+  let largest = 0;
+  for (const name of fs.readdirSync(DATA_DIR)) {
+    if (!/^\d{4}-\d{2}-\d{2}\.jsonl$/.test(name)) continue;
+    try {
+      largest = Math.max(largest, fs.statSync(path.join(DATA_DIR, name)).size);
+    } catch { /* raced with a rename/unlink — ignore */ }
+  }
+  return Math.ceil(largest * config.STORE_CONVERT_RESERVE_FACTOR) + config.STORE_FREE_MARGIN_BYTES;
+}
+
+// Returns { dir_bytes, deleted: [dates] }. Safe to call often: two readdirs and
+// one statfs when nothing needs deleting. Callers hold the pipeline lock so a
+// prune can never race a rollover or maintenance rewrite of the same files.
+//
+// Two conditions, either one triggers deletion of the oldest past days:
+//   1. the directory is over the byte budget (STORE_MAX_BYTES), or
+//   2. the disk has less free space than the next conversion needs.
 function pruneToBudget(todayKl) {
   ensureDataDir();
   let total = dataDirBytes();
   const deleted = [];
-  if (!(STORE_MAX_BYTES > 0) || total <= STORE_MAX_BYTES) {
-    lastPrune = { at: lastPrune.at, deleted: lastPrune.deleted, dir_bytes: total };
+  const enabled = STORE_MAX_BYTES > 0;
+  const free = freeDiskBytes();
+  const reserve = conversionReserveBytes();
+  // Bytes that must be freed to restore the reserve. Without statfs, fall back
+  // to treating the byte budget as the size of the disk.
+  const needFree = !enabled
+    ? 0
+    : free != null
+      ? Math.max(0, reserve - free)
+      : Math.max(0, total + reserve - STORE_MAX_BYTES);
+  let freed = 0;
+  const satisfied = () => total <= STORE_MAX_BYTES && freed >= needFree;
+  if (!enabled || satisfied()) {
+    lastPrune = {
+      at: lastPrune.at,
+      deleted: lastPrune.deleted,
+      dir_bytes: total,
+      free_bytes: free,
+      reserve_bytes: reserve,
+    };
     return { dir_bytes: total, deleted };
   }
 
@@ -508,7 +585,7 @@ function pruneToBudget(todayKl) {
   let storedDays = listDates().filter((d) => d.source !== "parquet").length;
 
   for (const date of days) {
-    if (total <= STORE_MAX_BYTES) break;
+    if (satisfied()) break;
     if (storedDays <= config.STORE_MIN_DAYS_KEPT) break;
     for (const name of [`${date}.parquet`, `weather-${date}.json`]) {
       const f = path.join(DATA_DIR, name);
@@ -516,24 +593,61 @@ function pruneToBudget(todayKl) {
         const { size } = fs.statSync(f);
         fs.unlinkSync(f);
         total -= size;
+        freed += size;
       } catch { /* weather cache may not exist */ }
     }
     deleted.push(date);
     storedDays -= 1;
   }
 
+  const mb = (n) => (n / 1048576).toFixed(0);
+  const freeNow = freeDiskBytes();
+  const state =
+    `directory ${mb(total)} MB (budget ${mb(STORE_MAX_BYTES)} MB)` +
+    (freeNow != null ? `, ${mb(freeNow)} MB free on disk` : "") +
+    `, ${mb(reserve)} MB needed free for the next conversion`;
   if (deleted.length) {
+    console.warn(`[store] freed disk space — deleted oldest day(s) ${deleted.join(", ")}; ${state}`);
+  }
+  if (!satisfied()) {
+    console.warn(`[store] disk is short but nothing more is safe to delete; ${state}`);
+  }
+  lastPrune = { at: Date.now(), deleted, dir_bytes: total, free_bytes: freeNow, reserve_bytes: reserve };
+  return { dir_bytes: total, deleted };
+}
+
+// Runs once at process start, synchronously, BEFORE anything is written.
+//
+// A conversion that dies part-way (out of disk, out of memory, a redeploy)
+// leaves its temporary file behind. Those files are named per process, so
+// nothing ever reused or removed them, and the prune above only knows how to
+// delete finished day files. On a small volume a few leftovers fill the disk
+// for good. No pipeline is running yet at this point, so every *.tmp in the
+// data directory is by definition an orphan.
+//
+// The prune then runs here rather than 30 s later behind the pipeline lock:
+// on a full volume the process used to die before that timer ever fired.
+function bootCleanup(todayKl) {
+  ensureDataDir();
+  let removed = 0;
+  let bytes = 0;
+  for (const name of fs.readdirSync(DATA_DIR)) {
+    if (!name.endsWith(".tmp")) continue;
+    const f = path.join(DATA_DIR, name);
+    try {
+      const st = fs.statSync(f);
+      if (!st.isFile()) continue;
+      fs.unlinkSync(f);
+      removed += 1;
+      bytes += st.size;
+    } catch { /* already gone */ }
+  }
+  if (removed) {
     console.warn(
-      `[store] over disk budget — deleted oldest day(s) ${deleted.join(", ")}; ` +
-        `directory now ${(total / 1048576).toFixed(0)} MB of ${(STORE_MAX_BYTES / 1048576).toFixed(0)} MB`
-    );
-  } else {
-    console.warn(
-      `[store] over disk budget (${(total / 1048576).toFixed(0)} MB) but nothing is safe to delete`
+      `[store] startup: removed ${removed} leftover temporary file(s), ${(bytes / 1048576).toFixed(0)} MB`
     );
   }
-  lastPrune = { at: Date.now(), deleted, dir_bytes: total };
-  return { dir_bytes: total, deleted };
+  return { removed_tmp: removed, removed_tmp_bytes: bytes, ...pruneToBudget(todayKl) };
 }
 
 // Used by /api/health.
@@ -558,8 +672,14 @@ function storeStats() {
     // removed — so a deletion is visible instead of a silent gap.
     dir_bytes: lastPrune.dir_bytes,
     max_bytes: STORE_MAX_BYTES > 0 ? STORE_MAX_BYTES : null,
+    free_bytes: lastPrune.free_bytes,
+    reserve_bytes: lastPrune.reserve_bytes,
     last_prune_ms: lastPrune.at,
     last_pruned_dates: lastPrune.deleted,
+    // Failed appends (disk full etc.). Non-zero means rows were dropped.
+    write_error_count: writeErrors.count,
+    last_write_error_ms: writeErrors.last_ms,
+    last_write_error_code: writeErrors.last_code,
     // history_dir (an absolute server filesystem path) was removed from this
     // payload — /api/health is unauthenticated and the path aided traversal
     // crafting + deployment fingerprinting.
@@ -573,6 +693,7 @@ module.exports = {
   loadDate,
   listDates,
   pruneToBudget,
+  bootCleanup,
   storeStats,
   klDate,
   normalizeRow,

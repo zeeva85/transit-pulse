@@ -116,63 +116,85 @@ async function augmentJsonlFile(date, model, snapper, shapesByRoute, inferredByB
   // server.js prevents overlap; this makes a collision non-destructive anyway.
   const tmp = `${file}.${process.pid}.${Date.now()}.tmp`;
   const out = fs.createWriteStream(tmp, { flags: "w" });
+  // Hold a write failure (ENOSPC on a full volume) instead of leaving it
+  // unhandled: a stream 'error' with no listener kills the process, and the
+  // rename below must never run on a half-written copy — that would replace
+  // the only complete record of the day with a truncated one.
+  let writeErr = null;
+  out.on("error", (err) => { if (!writeErr) writeErr = err; });
 
-  for (const row of rows) {
-    const augmented = { ...row };
-    const route = row.route;
-    const knownRoute = route && route !== "Unknown";
+  try {
+    for (const row of rows) {
+      const augmented = { ...row };
+      const route = row.route;
+      const knownRoute = route && route !== "Unknown";
 
-    // adj_lat / adj_lon: delegate to cross-day.js:adjustRow which handles all
-    // 3 lookup tiers (including Tier 3 byBusBucket for unknown-route buses)
-    // and fractional bucket interpolation. Returns null when no typical
-    // position exists (case 3) — fall through to raw in that case.
-    let adjLat = row.lat;
-    let adjLon = row.lon;
-    if (model) {
-      const adj = adjustRow(model, row);
-      if (adj) {
-        adjLat = adj.lat;
-        adjLon = adj.lon;
+      // adj_lat / adj_lon: delegate to cross-day.js:adjustRow which handles all
+      // 3 lookup tiers (including Tier 3 byBusBucket for unknown-route buses)
+      // and fractional bucket interpolation. Returns null when no typical
+      // position exists (case 3) — fall through to raw in that case.
+      let adjLat = row.lat;
+      let adjLon = row.lon;
+      if (model) {
+        const adj = adjustRow(model, row);
+        if (adj) {
+          adjLat = adj.lat;
+          adjLon = adj.lon;
+        }
       }
-    }
-    augmented.adj_lat = adjLat;
-    augmented.adj_lon = adjLon;
+      augmented.adj_lat = adjLat;
+      augmented.adj_lon = adjLon;
 
-    // snap_shape_id / snap_cumdist: project the adj position onto the bus's
-    // assigned route. For unknown-route buses, fall back to the inferred
-    // shape (one per bus, when available). Cross-route fallback is NOT
-    // applied here — Python only does that for unknown routes too.
-    let candidateSids = null;
-    if (knownRoute) {
-      candidateSids = shapesByRoute[route] || null;
-    } else if (inferredByBus[row.bus_id]) {
-      candidateSids = [inferredByBus[row.bus_id]];
-    }
-    if (candidateSids && candidateSids.length > 0 && adjLat != null && adjLon != null) {
-      const prev = prevShapeByBus.get(row.bus_id) || null;
-      const snap = snapper.snapPoint(adjLat, adjLon, candidateSids, prev);
-      if (snap) {
-        augmented.snap_shape_id = snap.shape_id;
-        augmented.snap_cumdist = snap.cumdist;
-        prevShapeByBus.set(row.bus_id, snap.shape_id);
-        augmentedRows += 1;
+      // snap_shape_id / snap_cumdist: project the adj position onto the bus's
+      // assigned route. For unknown-route buses, fall back to the inferred
+      // shape (one per bus, when available). Cross-route fallback is NOT
+      // applied here — Python only does that for unknown routes too.
+      let candidateSids = null;
+      if (knownRoute) {
+        candidateSids = shapesByRoute[route] || null;
+      } else if (inferredByBus[row.bus_id]) {
+        candidateSids = [inferredByBus[row.bus_id]];
+      }
+      if (candidateSids && candidateSids.length > 0 && adjLat != null && adjLon != null) {
+        const prev = prevShapeByBus.get(row.bus_id) || null;
+        const snap = snapper.snapPoint(adjLat, adjLon, candidateSids, prev);
+        if (snap) {
+          augmented.snap_shape_id = snap.shape_id;
+          augmented.snap_cumdist = snap.cumdist;
+          prevShapeByBus.set(row.bus_id, snap.shape_id);
+          augmentedRows += 1;
+        } else {
+          augmented.snap_shape_id = null;
+          augmented.snap_cumdist = null;
+        }
       } else {
         augmented.snap_shape_id = null;
         augmented.snap_cumdist = null;
       }
-    } else {
-      augmented.snap_shape_id = null;
-      augmented.snap_cumdist = null;
+
+      // Honor backpressure — on a slow volume the entire rewritten ~35 MB file
+      // otherwise piles up in the stream's in-memory buffer on top of the rows
+      // array this function already holds. once() also rejects if the stream
+      // errors while we wait.
+      if (writeErr) throw writeErr;
+      if (!out.write(JSON.stringify(augmented) + "\n")) await once(out, "drain");
     }
 
-    // Honor backpressure — on a slow volume the entire rewritten ~35 MB file
-    // otherwise piles up in the stream's in-memory buffer on top of the rows
-    // array this function already holds.
-    if (!out.write(JSON.stringify(augmented) + "\n")) await once(out, "drain");
+    // 'close' fires after a clean finish and after an error alike.
+    await new Promise((resolve) => {
+      out.once("close", resolve);
+      out.end();
+    });
+    if (writeErr) throw writeErr;
+    fs.renameSync(tmp, file);
+  } catch (err) {
+    // The source JSONL is untouched. Close the handle first (an unlinked file
+    // keeps its disk space while a descriptor is open), then drop the partial
+    // copy so a failed run cannot leave the volume fuller than it found it.
+    out.destroy();
+    try { fs.unlinkSync(tmp); } catch { /* never created, or already gone */ }
+    throw err;
   }
-
-  await new Promise((resolve) => out.end(resolve));
-  fs.renameSync(tmp, file);
   return { rows: rows.length, augmented_rows: augmentedRows, skipped: false };
 }
 
